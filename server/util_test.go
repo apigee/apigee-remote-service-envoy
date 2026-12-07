@@ -59,6 +59,31 @@ func TestDecodeToMap(t *testing.T) {
 	if diff := testutil.Diff(got, want); diff != "" {
 		t.Error(diff)
 	}
+
+	edgeIn := &pb.Struct{Fields: map[string]*pb.Value{
+		"unset_kind":    {},
+		"nil_value":     nil,
+		"nil_list":      {Kind: &pb.Value_ListValue{ListValue: nil}},
+		"nil_struct":    {Kind: &pb.Value_StructValue{StructValue: nil}},
+		"list_with_nil": {Kind: &pb.Value_ListValue{ListValue: &pb.ListValue{Values: []*pb.Value{nil, {}}}}},
+	}}
+	edgeWant := map[string]interface{}{
+		"unset_kind":    nil,
+		"nil_value":     nil,
+		"nil_list":      nil,
+		"nil_struct":    nil,
+		"list_with_nil": []interface{}{nil, nil},
+	}
+	edgeGot := DecodeToMap(edgeIn)
+	if diff := testutil.Diff(edgeGot, edgeWant); diff != "" {
+		t.Error(diff)
+	}
+	if edgeGot["nil_struct"] != nil {
+		t.Errorf("expected edgeGot[\"nil_struct\"] to be nil, got %T: %v", edgeGot["nil_struct"], edgeGot["nil_struct"])
+	}
+	if edgeGot["nil_list"] != nil {
+		t.Errorf("expected edgeGot[\"nil_list\"] to be nil, got %T: %v", edgeGot["nil_list"], edgeGot["nil_list"])
+	}
 }
 
 func TestProperties(t *testing.T) {
