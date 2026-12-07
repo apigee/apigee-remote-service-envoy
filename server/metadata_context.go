@@ -15,6 +15,7 @@
 package server
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/apigee/apigee-remote-service-golib/v2/auth"
@@ -22,6 +23,17 @@ import (
 	"github.com/apigee/apigee-remote-service-golib/v2/log"
 	"google.golang.org/protobuf/types/known/structpb"
 )
+
+// validEnvironmentPattern restricts the multitenant environment name supplied
+// via untrusted ALS metadata or request headers. The value is used in analytics
+// filesystem paths and outbound signed-URL paths, so it must be a single safe
+// identifier without path separators, traversal dots, tenant delimiters (~), or
+// other metacharacters.
+var validEnvironmentPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+func isValidEnvironment(env string) bool {
+	return validEnvironmentPattern.MatchString(env)
+}
 
 const (
 	extAuthzFilterNamespace = "envoy.filters.http.ext_authz"
@@ -122,6 +134,12 @@ func (h *Handler) decodeExtAuthzMetadata(fields map[string]*structpb.Value) (str
 		env := fields[headerEnvironment].GetStringValue()
 		if env == "" {
 			log.Warnf("Multitenant mode but %s header not found. Check Envoy config.", headerEnvironment)
+		} else if !isValidEnvironment(env) {
+			log.Warnf("Multitenant mode: rejecting record with invalid %s value", headerEnvironment)
+			return "", nil
+		} else if !h.isKnownEnvironment(env) {
+			log.Warnf("Multitenant mode: rejecting record for unknown environment %q (not bound to any API product)", env)
+			return "", nil
 		}
 		rootContext = &multitenantContext{h, env}
 	}

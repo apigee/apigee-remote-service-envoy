@@ -95,6 +95,35 @@ func (h *Handler) Environment() string {
 	return h.envName
 }
 
+// isKnownEnvironment reports whether env is bound to at least one API product
+// known to the product manager. In multitenant mode, restricting env to the set
+// advertised by the configured Apigee org prevents an unauthenticated ALS caller
+// from minting unbounded analytics tenants (open FDs, goroutines, directories,
+// and Prometheus time-series).
+//
+// Returns true when no product manager is attached or before the first product
+// poll loads any products; isValidEnvironment still enforces safe syntax.
+func (h *Handler) isKnownEnvironment(env string) bool {
+	if h.productMan == nil {
+		return true
+	}
+	products := h.productMan.Products()
+	if len(products) == 0 {
+		return true
+	}
+	for _, p := range products {
+		if p == nil {
+			continue
+		}
+		for _, e := range p.Environments {
+			if e == env {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // NewHandler creates a handler
 func NewHandler(config *Config) (*Handler, error) {
 
