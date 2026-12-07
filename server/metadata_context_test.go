@@ -15,11 +15,16 @@
 package server
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/apigee/apigee-remote-service-golib/v2/auth"
+	"github.com/apigee/apigee-remote-service-golib/v2/product"
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	v3 "github.com/envoyproxy/go-control-plane/envoy/data/accesslog/v3"
+	als "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -159,5 +164,211 @@ func TestEncodeMetadataHeadersExceptions(t *testing.T) {
 	}
 	if ac.Environment() != "test" {
 		t.Errorf("got: %s, want: %s", ac.Environment(), "test")
+	}
+}
+
+func TestIsValidEnvironment(t *testing.T) {
+	valid := []string{
+		"prod",
+		"test",
+		"staging-1",
+		"qa_env_02",
+		"A1-b_2",
+		strings.Repeat("a", 64),
+	}
+	for _, env := range valid {
+		if !isValidEnvironment(env) {
+			t.Errorf("isValidEnvironment(%q) = false, want true", env)
+		}
+	}
+
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"../tmp/pwned",
+		"../../../../../../../../tmp/pwned",
+		"../../../../poc/ssrf",
+		"prod/sub",
+		`prod\sub`,
+		"prod~other",
+		"prod%2fsub",
+		"prod?x=1",
+		"prod#frag",
+		"prod env",
+		"prod.v1",
+		strings.Repeat("a", 65),
+	}
+	for _, env := range invalid {
+		if isValidEnvironment(env) {
+			t.Errorf("isValidEnvironment(%q) = true, want false", env)
+		}
+	}
+}
+
+func TestDecodeExtAuthzMetadataMultitenantValidation(t *testing.T) {
+	pm := &testProductMan{
+		products: product.ProductsNameMap{
+			"p1": &product.APIProduct{
+				Name:         "p1",
+				Environments: []string{"prod", "staging-1"},
+			},
+			"nil-entry": nil,
+		},
+	}
+
+	h := &Handler{
+		orgName:       "org",
+		envName:       "*",
+		isMultitenant: true,
+		productMan:    pm,
+	}
+
+	testCases := []struct {
+		name     string
+		env      string
+		wantAPI  string
+		wantEnv  string
+		wantDrop bool
+	}{
+		{
+			name:    "known valid env accepted",
+			env:     "prod",
+			wantAPI: "api",
+			wantEnv: "prod",
+		},
+		{
+			name:    "second known valid env accepted",
+			env:     "staging-1",
+			wantAPI: "api",
+			wantEnv: "staging-1",
+		},
+		{
+			name:     "filesystem path traversal rejected",
+			env:      "../../../../../../../../tmp/pwned",
+			wantDrop: true,
+		},
+		{
+			name:     "signed-URL SSRF traversal rejected",
+			env:      "../../../../poc/ssrf",
+			wantDrop: true,
+		},
+		{
+			name:     "tenant delimiter tilde rejected",
+			env:      "prod~evil",
+			wantDrop: true,
+		},
+		{
+			name:     "unknown syntactically valid env rejected",
+			env:      "flood-0",
+			wantDrop: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]*structpb.Value{
+				headerAPI:         stringValueFrom("api"),
+				headerEnvironment: stringValueFrom(tc.env),
+			}
+			api, ac := h.decodeExtAuthzMetadata(fields)
+			if tc.wantDrop {
+				if api != "" || ac != nil {
+					t.Fatalf("expected record to be dropped, got api=%q ac=%#v", api, ac)
+				}
+				return
+			}
+			if api != tc.wantAPI || ac == nil || ac.Environment() != tc.wantEnv {
+				t.Fatalf("got api=%q ac=%#v, want api=%q env=%q", api, ac, tc.wantAPI, tc.wantEnv)
+			}
+		})
+	}
+
+	// Startup window with empty product catalog still rejects invalid syntax
+	// while allowing syntactically valid environments.
+	hEmpty := &Handler{
+		orgName:       "org",
+		envName:       "*",
+		isMultitenant: true,
+		productMan:    &testProductMan{products: product.ProductsNameMap{}},
+	}
+	if api, ac := hEmpty.decodeExtAuthzMetadata(map[string]*structpb.Value{
+		headerAPI:         stringValueFrom("api"),
+		headerEnvironment: stringValueFrom("prod"),
+	}); api != "api" || ac == nil || ac.Environment() != "prod" {
+		t.Errorf("expected valid env during empty-product startup window, got api=%q ac=%#v", api, ac)
+	}
+	if api, ac := hEmpty.decodeExtAuthzMetadata(map[string]*structpb.Value{
+		headerAPI:         stringValueFrom("api"),
+		headerEnvironment: stringValueFrom("../../../../tmp/pwned"),
+	}); api != "" || ac != nil {
+		t.Errorf("expected traversal env to be rejected even when products are empty, got api=%q ac=%#v", api, ac)
+	}
+}
+
+func TestHandleHTTPLogsMultitenantEnvValidation(t *testing.T) {
+	analyticsMan := &testAnalyticsMan{}
+	pm := &testProductMan{
+		products: product.ProductsNameMap{
+			"p1": &product.APIProduct{
+				Name:         "p1",
+				Environments: []string{"prod"},
+			},
+		},
+	}
+	s := AccessLogServer{
+		handler: &Handler{
+			orgName:       "org",
+			envName:       "*",
+			isMultitenant: true,
+			analyticsMan:  analyticsMan,
+			productMan:    pm,
+		},
+	}
+
+	makeEntry := func(env string) *v3.HTTPAccessLogEntry {
+		return &v3.HTTPAccessLogEntry{
+			Request: &v3.HTTPRequestProperties{
+				Path:          "/v1/test",
+				RequestMethod: core.RequestMethod_GET,
+			},
+			Response: &v3.HTTPResponseProperties{},
+			CommonProperties: &v3.AccessLogCommon{
+				Metadata: &core.Metadata{
+					FilterMetadata: map[string]*structpb.Struct{
+						extAuthzFilterNamespace: {
+							Fields: map[string]*structpb.Value{
+								headerAPI:         stringValueFrom("api"),
+								headerEnvironment: stringValueFrom(env),
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	entries := []*v3.HTTPAccessLogEntry{
+		makeEntry("prod"),
+		makeEntry("../../../../../../../../tmp/pwned"),
+		makeEntry("../../../../poc/ssrf"),
+	}
+	for i := 0; i < 100; i++ {
+		entries = append(entries, makeEntry(fmt.Sprintf("flood-%d", i)))
+	}
+
+	msg := &als.StreamAccessLogsMessage_HttpLogs{
+		HttpLogs: &als.StreamAccessLogsMessage_HTTPAccessLogEntries{
+			LogEntry: entries,
+		},
+	}
+	if err := s.handleHTTPLogs(msg); err != nil {
+		t.Fatalf("handleHTTPLogs returned unexpected error: %v", err)
+	}
+	if len(analyticsMan.records) != 1 {
+		t.Fatalf("got %d analytics records, want 1 (only known valid env)", len(analyticsMan.records))
+	}
+	if analyticsMan.records[0].Environment != "prod" {
+		t.Errorf("got Environment %q, want %q", analyticsMan.records[0].Environment, "prod")
 	}
 }

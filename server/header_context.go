@@ -73,10 +73,17 @@ func (h *Handler) decodeMetadataHeaders(headers map[string]string) (string, *aut
 
 	var rootContext context.Context = h
 	if h.isMultitenant {
-		if headers[headerEnvironment] == "" {
+		env := headers[headerEnvironment]
+		if env == "" {
 			log.Warnf("Multitenant mode but %s header not found. Check Envoy config.", headerEnvironment)
+		} else if !isValidEnvironment(env) {
+			log.Warnf("Multitenant mode: rejecting record with invalid %s value", headerEnvironment)
+			return "", nil
+		} else if !h.isKnownEnvironment(env) {
+			log.Warnf("Multitenant mode: rejecting record for unknown environment %q (not bound to any API product)", env)
+			return "", nil
 		}
-		rootContext = &multitenantContext{h, headers[headerEnvironment]}
+		rootContext = &multitenantContext{h, env}
 	}
 
 	return api, &auth.Context{

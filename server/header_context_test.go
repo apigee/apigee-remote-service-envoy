@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/apigee/apigee-remote-service-golib/v2/auth"
+	"github.com/apigee/apigee-remote-service-golib/v2/product"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 )
 
@@ -159,5 +160,41 @@ func TestMetadataHeadersNilCheck(t *testing.T) {
 	opts := makeMetadataHeaders("api", nil, true)
 	if opts != nil {
 		t.Errorf("should return nil if no context")
+	}
+}
+
+func TestDecodeMetadataHeadersMultitenantValidation(t *testing.T) {
+	h := &Handler{
+		orgName:       "org",
+		envName:       "*",
+		isMultitenant: true,
+		productMan: &testProductMan{
+			products: product.ProductsNameMap{
+				"p1": &product.APIProduct{
+					Name:         "p1",
+					Environments: []string{"prod"},
+				},
+			},
+		},
+	}
+
+	if api, ac := h.decodeMetadataHeaders(map[string]string{
+		headerAPI:         "api",
+		headerEnvironment: "prod",
+	}); api != "api" || ac == nil || ac.Environment() != "prod" {
+		t.Fatalf("expected known valid env to be accepted, got api=%q ac=%#v", api, ac)
+	}
+
+	for _, badEnv := range []string{
+		"../../../../../../../../tmp/pwned",
+		"../../../../poc/ssrf",
+		"unknown-env",
+	} {
+		if api, ac := h.decodeMetadataHeaders(map[string]string{
+			headerAPI:         "api",
+			headerEnvironment: badEnv,
+		}); api != "" || ac != nil {
+			t.Errorf("expected bad env %q to be rejected, got api=%q ac=%#v", badEnv, api, ac)
+		}
 	}
 }
