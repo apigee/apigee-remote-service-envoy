@@ -25,7 +25,7 @@ import (
 )
 
 // DecodeToMap converts a pb.Struct to a map from strings to Go types.
-// DecodeToMap panics if s is invalid.
+// Unset or invalid values decode to nil.
 func DecodeToMap(s *pb.Struct) map[string]interface{} {
 	if s == nil { return nil }
 	m := make(map[string]interface{}, len(s.Fields))
@@ -36,6 +36,9 @@ func DecodeToMap(s *pb.Struct) map[string]interface{} {
 }
 
 func decodeValue(v *pb.Value) interface{} {
+	if v == nil {
+		return nil
+	}
 	switch k := v.Kind.(type) {
 	case *pb.Value_NullValue:
 		return nil
@@ -46,13 +49,21 @@ func decodeValue(v *pb.Value) interface{} {
 	case *pb.Value_BoolValue:
 		return k.BoolValue
 	case *pb.Value_StructValue:
+		if k.StructValue == nil {
+			return nil
+		}
 		return DecodeToMap(k.StructValue)
 	case *pb.Value_ListValue:
+		if k.ListValue == nil {
+			return nil
+		}
 		s := make([]interface{}, len(k.ListValue.Values))
-		for i, e := range k.ListValue.Values { s[i] = decodeValue(e) }
+		for i, e := range k.ListValue.Values {
+			s[i] = decodeValue(e)
+		}
 		return s
 	default:
-		panic("protostruct: unknown kind")
+		return nil
 	}
 }
 
