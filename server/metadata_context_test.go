@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apigee/apigee-remote-service-golib/v2/auth"
 	"github.com/apigee/apigee-remote-service-golib/v2/product"
@@ -284,8 +285,7 @@ func TestDecodeExtAuthzMetadataMultitenantValidation(t *testing.T) {
 		})
 	}
 
-	// Startup window with empty product catalog still rejects invalid syntax
-	// while allowing syntactically valid environments.
+	// Fail closed when productMan is configured but has no loaded products.
 	hEmpty := &Handler{
 		orgName:       "org",
 		envName:       "*",
@@ -295,14 +295,71 @@ func TestDecodeExtAuthzMetadataMultitenantValidation(t *testing.T) {
 	if api, ac := hEmpty.decodeExtAuthzMetadata(map[string]*structpb.Value{
 		headerAPI:         stringValueFrom("api"),
 		headerEnvironment: stringValueFrom("prod"),
-	}); api != "api" || ac == nil || ac.Environment() != "prod" {
-		t.Errorf("expected valid env during empty-product startup window, got api=%q ac=%#v", api, ac)
+	}); api != "" || ac != nil {
+		t.Errorf("expected empty-product catalog to fail closed for %q, got api=%q ac=%#v", "prod", api, ac)
 	}
 	if api, ac := hEmpty.decodeExtAuthzMetadata(map[string]*structpb.Value{
 		headerAPI:         stringValueFrom("api"),
 		headerEnvironment: stringValueFrom("../../../../tmp/pwned"),
 	}); api != "" || ac != nil {
-		t.Errorf("expected traversal env to be rejected even when products are empty, got api=%q ac=%#v", api, ac)
+		t.Errorf("expected traversal env to be rejected when products are empty, got api=%q ac=%#v", api, ac)
+	}
+}
+
+type countingProductMan struct {
+	testProductMan
+	calls int
+}
+
+func (c *countingProductMan) Products() product.ProductsNameMap {
+	c.calls++
+	return c.products
+}
+
+func TestIsKnownEnvironmentCacheAndFailClosed(t *testing.T) {
+	pm := &countingProductMan{
+		testProductMan: testProductMan{
+			products: product.ProductsNameMap{
+				"p1": &product.APIProduct{
+					Name:         "p1",
+					Environments: []string{"prod"},
+				},
+			},
+		},
+	}
+	h := &Handler{
+		orgName:       "org",
+		envName:       "*",
+		isMultitenant: true,
+		productMan:    pm,
+	}
+
+	for i := 0; i < 100; i++ {
+		if !h.isKnownEnvironment("prod") {
+			t.Fatalf("call %d: expected prod to be known", i)
+		}
+		if h.isKnownEnvironment(fmt.Sprintf("flood-%d", i)) {
+			t.Fatalf("call %d: expected flood-%d to be rejected", i, i)
+		}
+	}
+	if pm.calls != 1 {
+		t.Errorf("Products() called %d times across 200 checks, want 1 (cached)", pm.calls)
+	}
+
+	// Expire cache and verify refresh picks up newly added environments.
+	pm.products["p2"] = &product.APIProduct{
+		Name:         "p2",
+		Environments: []string{"staging"},
+	}
+	h.knownEnvsMu.Lock()
+	h.knownEnvsUpdatedAt = time.Now().Add(-2 * knownEnvsCacheTTL)
+	h.knownEnvsMu.Unlock()
+
+	if !h.isKnownEnvironment("staging") {
+		t.Errorf("expected staging to be known after cache TTL refresh")
+	}
+	if pm.calls != 2 {
+		t.Errorf("Products() called %d times after TTL expiry, want 2", pm.calls)
 	}
 }
 
