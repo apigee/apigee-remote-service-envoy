@@ -46,6 +46,9 @@ var (
 // control characters, more than 3 encoding levels, or more than 256 distinct
 // interpretations).
 func expandPathInterpretations(rawPath string) ([]string, error) {
+	if isCleanASCIIPath(rawPath) {
+		return []string{rawPath}, nil
+	}
 	if hasControlChar(rawPath) {
 		return nil, errControlCharInPath
 	}
@@ -403,42 +406,76 @@ func mergeSlashes(p string) string {
 	return b.String()
 }
 
-// removeDotSegments resolves "." and ".." path segments per RFC 3986 §5.2.4
-// while preserving trailing slashes (so "/public/" remains "/public/").
+// isCleanASCIIPath reports whether p is a normal slash-rooted printable ASCII
+// path that cannot change under any decoding or structural normalization step,
+// avoiding per-request map, slice, and NFKC allocations on the common path.
+func isCleanASCIIPath(p string) bool {
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		b := p[i]
+		if b <= 0x20 || b >= 0x7f {
+			return false
+		}
+		switch b {
+		case '%', '\\', ';', '?', '#':
+			return false
+		case '/':
+			if i+1 < len(p) && (p[i+1] == '/' || p[i+1] == '.') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// removeDotSegments resolves "." and ".." path segments strictly per RFC 3986
+// section 5.2.4, preserving empty segments (so "//" is not silently merged
+// before ".." pops segments; Phase B's mergeSlashes produces the merged
+// interpretation separately) and preserving trailing slashes.
 func removeDotSegments(p string) string {
 	if p == "" {
 		return ""
 	}
-	leadingSlash := strings.HasPrefix(p, "/")
-	trailingSlash := strings.HasSuffix(p, "/")
-	segs := strings.Split(p, "/")
-	if n := len(segs); n > 0 && (segs[n-1] == "." || segs[n-1] == "..") {
-		trailingSlash = true
-	}
-
-	stack := make([]string, 0, len(segs))
-	for _, seg := range segs {
-		switch seg {
-		case "", ".":
-			continue
-		case "..":
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
+	in := p
+	out := make([]string, 0, strings.Count(p, "/")+1)
+	for len(in) > 0 {
+		switch {
+		case strings.HasPrefix(in, "../"):
+			in = in[3:]
+		case strings.HasPrefix(in, "./"):
+			in = in[2:]
+		case strings.HasPrefix(in, "/./"):
+			in = in[2:]
+		case in == "/.":
+			in = "/"
+		case strings.HasPrefix(in, "/../"):
+			in = in[3:]
+			if len(out) > 0 {
+				out = out[:len(out)-1]
 			}
+		case in == "/..":
+			in = "/"
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		case in == "." || in == "..":
+			in = ""
 		default:
-			stack = append(stack, seg)
+			start := 0
+			if in[0] == '/' {
+				start = 1
+			}
+			if idx := strings.IndexByte(in[start:], '/'); idx >= 0 {
+				end := start + idx
+				out = append(out, in[:end])
+				in = in[end:]
+			} else {
+				out = append(out, in)
+				in = ""
+			}
 		}
 	}
-
-	res := strings.Join(stack, "/")
-	if leadingSlash {
-		res = "/" + res
-	}
-	if trailingSlash && res != "/" && res != "" && !strings.HasSuffix(res, "/") {
-		res += "/"
-	}
-	if res == "" && leadingSlash {
-		res = "/"
-	}
-	return res
+	return strings.Join(out, "")
 }
