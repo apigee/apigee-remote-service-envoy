@@ -64,6 +64,15 @@ func TestCheckPathNormalizationWithRealProductManager(t *testing.T) {
 				Resources: []string{"/"},
 			},
 			{
+				Name:         "split-slash-product",
+				DisplayName:  "split-slash-product",
+				Environments: []string{"env"},
+				Attributes: []product.Attribute{
+					{Name: product.TargetsAttr, Value: "api"},
+				},
+				Resources: []string{"/a/b/x/**", "/a/ok"},
+			},
+			{
 				Name:         "quota-ops",
 				DisplayName:  "quota-ops",
 				Environments: []string{"env"},
@@ -251,4 +260,101 @@ func TestCheckPathNormalizationWithRealProductManager(t *testing.T) {
 			t.Fatalf("expected 2 unique quotas applied across interpretations, got %d (%v)", len(applied), applied)
 		}
 	})
+
+	t.Run("deny/rfc3986 empty segment popped by dotdot without merge_slashes", func(t *testing.T) {
+		// Under Envoy's default merge_slashes: false (strict RFC 3986 §5.2.4),
+		// /a/b/x//../../ok resolves to /a/b/ok (first ".." pops the empty
+		// segment between "//", second ".." pops "x"). split-slash-product
+		// allows /a/b/x/** and /a/ok, but NOT /a/b/ok, so this must be denied.
+		code, _ := checkPath(t, []string{"split-slash-product"}, "/a/b/x//../../ok")
+		if code != rpc.PERMISSION_DENIED {
+			t.Errorf("got %s, want PERMISSION_DENIED", code)
+		}
+	})
+}
+
+func TestRemoveDotSegmentsRFC3986(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"/", "/"},
+		{"/a/b/x//../../ok", "/a/b/ok"},
+		{"/a/b/c/./../../g", "/a/g"},
+		{"/public/", "/public/"},
+		{"/public/.", "/public/"},
+		{"/public/a/..", "/public/"},
+		{"/../admin", "/admin"},
+		{"/..", "/"},
+		{"//admin", "//admin"},
+		{"/files/v1..v2", "/files/v1..v2"},
+		{"a/b/../c", "a/c"},
+		{"./a/b", "a/b"},
+		{"../a/b", "a/b"},
+		{"..", ""},
+		{".", ""},
+	}
+	for _, tc := range cases {
+		if got := removeDotSegments(tc.in); got != tc.want {
+			t.Errorf("removeDotSegments(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	got, err := expandPathInterpretations("/a/b/x//../../ok")
+	if err != nil {
+		t.Fatalf("expandPathInterpretations returned error: %v", err)
+	}
+	gotSet := make(map[string]bool, len(got))
+	for _, p := range got {
+		gotSet[p] = true
+	}
+	for _, want := range []string{
+		"/a/b/x//../../ok",
+		"/a/b/x/../../ok",
+		"/a/b/ok",
+		"/a/ok",
+	} {
+		if !gotSet[want] {
+			t.Errorf("expandPathInterpretations(\"/a/b/x//../../ok\") = %v, missing %q", got, want)
+		}
+	}
+}
+
+func TestIsCleanASCIIPath(t *testing.T) {
+	clean := []string{
+		"/",
+		"/public/",
+		"/v1/users/123",
+		"/public/files/v1..v2",
+		"/api/v2/items-1_2.json",
+	}
+	for _, p := range clean {
+		if !isCleanASCIIPath(p) {
+			t.Errorf("isCleanASCIIPath(%q) = false, want true", p)
+		}
+	}
+
+	notClean := []string{
+		"",
+		"relative/path",
+		"/public//admin",
+		"/public/./a",
+		"/public/../a",
+		"/public/.",
+		"/public/..",
+		"/public/%2e%2e",
+		`/public\admin`,
+		"/public/a;v=1",
+		"/public/a?b=1",
+		"/public/a#frag",
+		"/public/hello world",
+		"/public/café",
+		"/public/a\x00b",
+	}
+	for _, p := range notClean {
+		if isCleanASCIIPath(p) {
+			t.Errorf("isCleanASCIIPath(%q) = true, want false", p)
+		}
+	}
 }
