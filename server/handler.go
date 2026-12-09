@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/apigee/apigee-remote-service-golib/v2/analytics"
 	"github.com/apigee/apigee-remote-service-golib/v2/auth"
@@ -55,7 +56,13 @@ type Handler struct {
 	authMan      auth.Manager
 	analyticsMan analytics.Manager
 	quotaMan     quota.Manager
+
+	knownEnvsMu        sync.RWMutex
+	knownEnvs          map[string]struct{}
+	knownEnvsUpdatedAt time.Time
 }
+
+const knownEnvsCacheTTL = 5 * time.Second
 
 // Close waits for all managers to close
 func (h *Handler) Close() {
@@ -97,31 +104,45 @@ func (h *Handler) Environment() string {
 
 // isKnownEnvironment reports whether env is bound to at least one API product
 // known to the product manager. In multitenant mode, restricting env to the set
-// advertised by the configured Apigee org prevents an unauthenticated ALS caller
-// from minting unbounded analytics tenants (open FDs, goroutines, directories,
-// and Prometheus time-series).
+// advertised by the configured Apigee org prevents an unauthenticated caller
+// (via ALS or ext_authz Check) from minting unbounded analytics tenants (open
+// FDs, goroutines, directories, and Prometheus time-series).
 //
-// Returns true when no product manager is attached or before the first product
-// poll loads any products; isValidEnvironment still enforces safe syntax.
+// Fails closed when productMan is configured and has no loaded products; returns
+// true only when productMan is nil (unit tests without a product manager).
+// Results are cached briefly to avoid synchronizing with productsMux on every
+// request or ALS record.
 func (h *Handler) isKnownEnvironment(env string) bool {
 	if h.productMan == nil {
 		return true
 	}
-	products := h.productMan.Products()
-	if len(products) == 0 {
-		return true
+
+	h.knownEnvsMu.RLock()
+	if !h.knownEnvsUpdatedAt.IsZero() && time.Since(h.knownEnvsUpdatedAt) < knownEnvsCacheTTL {
+		_, ok := h.knownEnvs[env]
+		h.knownEnvsMu.RUnlock()
+		return ok
 	}
+	h.knownEnvsMu.RUnlock()
+
+	products := h.productMan.Products()
+	envs := make(map[string]struct{})
 	for _, p := range products {
 		if p == nil {
 			continue
 		}
 		for _, e := range p.Environments {
-			if e == env {
-				return true
-			}
+			envs[e] = struct{}{}
 		}
 	}
-	return false
+
+	h.knownEnvsMu.Lock()
+	h.knownEnvs = envs
+	h.knownEnvsUpdatedAt = time.Now()
+	h.knownEnvsMu.Unlock()
+
+	_, ok := envs[env]
+	return ok
 }
 
 // NewHandler creates a handler
