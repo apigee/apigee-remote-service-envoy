@@ -60,9 +60,15 @@ func (a *AuthorizationServer) Check(ctx gocontext.Context, req *envoy_auth.Check
 	envFromEnvoy, envFromEnvoyExists := req.Attributes.ContextExtensions[envContextKey]
 	if a.handler.isMultitenant {
 		if envFromEnvoyExists && envFromEnvoy != "" {
-			rootContext = &multitenantContext{
-				a.handler,
-				envFromEnvoy,
+			if !isValidEnvironment(envFromEnvoy) {
+				err = fmt.Errorf("invalid %s metadata value", envContextKey)
+			} else if !a.handler.isKnownEnvironment(envFromEnvoy) {
+				err = fmt.Errorf("unknown %s metadata value: %q", envContextKey, envFromEnvoy)
+			} else {
+				rootContext = &multitenantContext{
+					a.handler,
+					envFromEnvoy,
+				}
 			}
 		} else {
 			err = fmt.Errorf("no %s metadata for multi-tentant mode", envContextKey)

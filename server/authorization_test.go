@@ -31,6 +31,7 @@ import (
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	"github.com/gogo/googleapis/google/rpc"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -72,7 +73,8 @@ func TestCheck(t *testing.T) {
 
 	products := product.ProductsNameMap{
 		"product1": &product.APIProduct{
-			DisplayName: "product1",
+			DisplayName:  "product1",
+			Environments: []string{"test"},
 		},
 	}
 
@@ -453,6 +455,161 @@ func TestImmediateAnalytics(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got: %#v, want: %#v", got, want)
 	}
+}
+
+func TestCheckMultitenantEnvValidation(t *testing.T) {
+	knownProducts := product.ProductsNameMap{
+		"p1": &product.APIProduct{
+			Name:         "p1",
+			DisplayName:  "p1",
+			Environments: []string{"prod"},
+		},
+	}
+
+	rejectedCases := []struct {
+		name     string
+		env      string
+		products product.ProductsNameMap
+	}{
+		{
+			name:     "filesystem path traversal",
+			env:      "../../../../../../../../tmp/pwned-check",
+			products: knownProducts,
+		},
+		{
+			name:     "signed-URL SSRF traversal",
+			env:      "../../../../poc/ssrf-check",
+			products: knownProducts,
+		},
+		{
+			name:     "tenant delimiter tilde",
+			env:      "prod~evil-check",
+			products: knownProducts,
+		},
+		{
+			name:     "unknown syntactically valid env",
+			env:      "flood-unauth-check-0",
+			products: knownProducts,
+		},
+		{
+			name:     "empty product catalog fails closed",
+			env:      "prod-empty-catalog",
+			products: product.ProductsNameMap{},
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			authMan := &testAuthMan{}
+			authMan.sendAuth(nil, libAuth.ErrNoAuth)
+			analyticsMan := &testAnalyticsMan{}
+			srv := AuthorizationServer{
+				handler: &Handler{
+					orgName:       "org",
+					envName:       "*",
+					isMultitenant: true,
+					apiHeader:     headerAPI,
+					apiKeyHeader:  "x-api-key",
+					authMan:       authMan,
+					productMan:    &testProductMan{products: tc.products, api: "api", resolve: true},
+					quotaMan:      &testQuotaMan{},
+					analyticsMan:  analyticsMan,
+				},
+			}
+			req := &v3.CheckRequest{
+				Attributes: &v3.AttributeContext{
+					ContextExtensions: map[string]string{
+						envContextKey: tc.env,
+					},
+					Request: &v3.AttributeContext_Request{
+						Http: &v3.AttributeContext_HttpRequest{
+							Path:    "/v1/test",
+							Method:  http.MethodGet,
+							Headers: map[string]string{headerAPI: "api"},
+						},
+						Time: timestamppb.Now(),
+					},
+				},
+			}
+
+			resp, err := srv.Check(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Check returned error: %v", err)
+			}
+			if resp.Status.Code != int32(rpc.INTERNAL) {
+				t.Errorf("got status %d, want INTERNAL (%d)", resp.Status.Code, rpc.INTERNAL)
+			}
+			if authMan.ctx != nil {
+				t.Errorf("Authenticate() was called with ctx=%#v, expected rejection before Authenticate", authMan.ctx)
+			}
+			if len(analyticsMan.records) != 0 {
+				t.Errorf("got %d analytics records, want 0 (unvalidated env must never reach SendRecords)", len(analyticsMan.records))
+			}
+
+			// Verify no Prometheus series was created with the attacker-controlled env label.
+			families, err := prometheus.DefaultGatherer.Gather()
+			if err != nil {
+				t.Fatalf("Gather metrics: %v", err)
+			}
+			for _, mf := range families {
+				if mf.GetName() != "auth_requests_seconds" {
+					continue
+				}
+				for _, m := range mf.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "env" && lp.GetValue() == tc.env {
+							t.Errorf("unexpected Prometheus auth_requests_seconds label env=%q emitted for rejected env", tc.env)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("accept known env still logs unauthenticated analytics", func(t *testing.T) {
+		authMan := &testAuthMan{}
+		authMan.sendAuth(nil, libAuth.ErrNoAuth)
+		analyticsMan := &testAnalyticsMan{}
+		srv := AuthorizationServer{
+			handler: &Handler{
+				orgName:       "org",
+				envName:       "*",
+				isMultitenant: true,
+				apiHeader:     headerAPI,
+				apiKeyHeader:  "x-api-key",
+				authMan:       authMan,
+				productMan:    &testProductMan{products: knownProducts, api: "api", resolve: true},
+				quotaMan:      &testQuotaMan{},
+				analyticsMan:  analyticsMan,
+			},
+		}
+		req := &v3.CheckRequest{
+			Attributes: &v3.AttributeContext{
+				ContextExtensions: map[string]string{
+					envContextKey: "prod",
+				},
+				Request: &v3.AttributeContext_Request{
+					Http: &v3.AttributeContext_HttpRequest{
+						Path:    "/v1/test",
+						Method:  http.MethodGet,
+						Headers: map[string]string{headerAPI: "api"},
+					},
+					Time: timestamppb.Now(),
+				},
+			},
+		}
+
+		resp, err := srv.Check(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Check returned error: %v", err)
+		}
+		if resp.Status.Code != int32(rpc.UNAUTHENTICATED) {
+			t.Errorf("got status %d, want UNAUTHENTICATED (%d)", resp.Status.Code, rpc.UNAUTHENTICATED)
+		}
+		if len(analyticsMan.records) != 1 || analyticsMan.records[0].Environment != "prod" {
+			t.Errorf("expected 1 analytics record for env=prod, got %#v", analyticsMan.records)
+		}
+	})
 }
 
 type testAuthMan struct {
