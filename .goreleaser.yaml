@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+version: 2
+
 builds:
   - id: default
     main: main.go
@@ -37,10 +39,11 @@ builds:
 
 archives:
   - id: default
-    format: tar.gz
+    formats:
+      - tar.gz
     name_template: >-
-      {{ .ProjectName }}_
-      {{- if eq .Os "darwin" }}macOS{{ else }}{{ .Os | title }}{{ end }}_
+      {{ .ProjectName }}_{{ .Version }}_
+      {{- if eq .Os "darwin" }}macOS{{ else }}{{ .Os }}{{ end }}_
       {{- if eq .Arch "amd64" }}64-bit{{ else }}{{ .Arch }}{{ end }}
     files:
       - LICENSE
@@ -49,10 +52,10 @@ archives:
       - default
 
   - id: goboring
-    format: tar.gz
+    formats:
+      - tar.gz
     name_template: >-
-      {{ .ProjectName }}_
-      {{- .Os | title }}_
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_
       {{- if eq .Arch "amd64" }}64-bit_goboring{{ else }}{{ .Arch }}{{ end }}
     files:
       - LICENSE

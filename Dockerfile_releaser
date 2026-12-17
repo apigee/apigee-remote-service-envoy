@@ -36,5 +36,4 @@ ENV GODEBUG=fips140=on
 RUN go mod download
 RUN go mod tidy
 
-RUN GITHUB_TOKEN=$GITHUB_TOKEN 
-GORELEASER_CURRENT_TAG=$VERSION goreleaser release --clean
+RUN GITHUB_TOKEN=$GITHUB_TOKEN GORELEASER_CURRENT_TAG=$VERSION goreleaser release --clean
