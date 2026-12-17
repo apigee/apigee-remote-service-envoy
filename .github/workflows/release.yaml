@@ -22,6 +22,10 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # goreleaser creates the GitHub release with GITHUB_TOKEN; the default
+    # token is read-only, so grant contents:write explicitly.
+    permissions:
+      contents: write
     steps:
       -
         name: Checkout
